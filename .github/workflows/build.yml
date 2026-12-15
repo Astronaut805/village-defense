@@ -38,25 +38,15 @@ jobs:
 
       - name: Диагностика (если сборка упала)
         if: steps.build.outcome == 'failure'
-        working-directory: ${{ env.SRC }}
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/diag"
           D="$GITHUB_WORKSPACE/diag"
-          cat > "$D/init.gradle" <<'GRADLE'
-          allprojects {
-            tasks.withType(JavaCompile).configureEach {
-              options.compilerArgs += ['-Xmaxerrs', '5000', '-Xmaxwarns', '0']
-            }
-          }
-          GRADLE
-          gradle compileJava --no-daemon --console=plain --continue -I "$D/init.gradle" > "$D/errors.txt" 2>&1 || true
-          JAR=$(find ~/.gradle ~/.cache -name '*.jar' -size +5M 2>/dev/null | grep -i minecraft | grep -iv sources | head -n 5 | tee "$D/jars.txt" | head -n 1)
+          mkdir -p "$D"
+          JAR=$(find ~/.gradle -name 'minecraft-merged-deobf-*.jar' | head -n 1)
           echo "Minecraft jar: $JAR"
-          for J in $(cat "$D/jars.txt"); do
-            for C in net.minecraft.world.entity.EntityType net.minecraft.world.item.Items net.minecraft.server.level.ServerPlayer net.minecraft.world.entity.LivingEntity net.minecraft.world.entity.Mob net.minecraft.world.level.block.Blocks; do
-              javap -public -cp "$J" "$C" >> "$D/api.txt" 2>&1 || true
-            done
-          done
+          unzip -Z1 "$JAR" | grep '^net/minecraft/.*\.class$' | grep -v '\$' | sed 's/\.class$//; s#/#.#g' > "$D/classes.txt"
+          wc -l "$D/classes.txt"
+          xargs -a "$D/classes.txt" -n 300 javap -public -cp "$JAR" 2>/dev/null | gzip -9 > "$D/api-all.txt.gz" || true
+          ls -la "$D"
 
       - name: Приложить диагностику
         if: steps.build.outcome == 'failure'
