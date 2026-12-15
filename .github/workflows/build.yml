@@ -1,0 +1,41 @@
+name: Сборка мода из zip
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Забрать код
+        uses: actions/checkout@v4
+
+      - name: Распаковать zip
+        run: |
+          mkdir -p unpacked
+          unzip -q -o ./*.zip -d unpacked
+          SRC=$(dirname "$(find unpacked -name build.gradle | head -n 1)")
+          echo "Проект: $SRC"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+
+      - name: Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Gradle 9.6
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.6.0
+
+      - name: Собрать
+        working-directory: ${{ env.SRC }}
+        run: gradle build --no-daemon --stacktrace
+
+      - name: Приложить jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: village-defense-jar
+          path: ${{ env.SRC }}/build/libs/*.jar
