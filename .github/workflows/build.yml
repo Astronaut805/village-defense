@@ -25,10 +25,10 @@ jobs:
           distribution: temurin
           java-version: 25
 
-      - name: Gradle 9.6
+      - name: Gradle 9.8
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 9.6.0
+          gradle-version: 9.8.0
 
       - name: Собрать
         working-directory: ${{ env.SRC }}
