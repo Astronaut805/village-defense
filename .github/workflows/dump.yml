@@ -1,0 +1,179 @@
+name: Выгрузка API Minecraft
+
+# Одноразовая задача: собирает точное описание классов Minecraft 26.3 и Fabric API,
+# чтобы код ездового ящера писался по реальным данным. После получения результата файл можно удалить.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/dump.yml'
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Забрать код
+        uses: actions/checkout@v4
+
+      - name: Распаковать zip
+        run: |
+          ZIP=$(ls -t ./*.zip | head -n 1)
+          [ -n "$ZIP" ] || { echo "В репозитории нет zip-файла с модом"; exit 1; }
+          echo "Архив: $ZIP"
+          mkdir -p unpacked
+          unzip -q -o "$ZIP" -d unpacked
+          SRC=$(dirname "$(find unpacked -name build.gradle | head -n 1)")
+          echo "Проект: $SRC"
+          echo "SRC=$GITHUB_WORKSPACE/$SRC" >> "$GITHUB_ENV"
+
+      - name: Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Gradle 9.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.8.0
+
+      - name: Скачать Minecraft и Fabric
+        continue-on-error: true
+        working-directory: ${{ env.SRC }}
+        run: gradle compileJava --no-daemon --console=plain
+
+      - name: Выгрузить описание API
+        continue-on-error: true
+        run: |
+          # шаг не должен прерываться из-за одной неудачной команды
+          set +e
+          set -u
+          W="${GITHUB_WORKSPACE:-$PWD}"
+          OUT="$W/api-dump"
+          mkdir -p "$OUT"
+          LOG="$OUT/where.txt"
+          : > "$LOG"
+          say() { echo "$@" | tee -a "$LOG"; }
+
+          say "== Java"
+          java -version >> "$LOG" 2>&1
+          say "== jar-файлы Minecraft в кэше Gradle (размер, путь)"
+          find ~/.gradle -name 'minecraft*.jar' -printf '%s %p\n' 2>/dev/null | sort -rn | head -n 30 | tee -a "$LOG"
+
+          MC=$(find ~/.gradle -name 'minecraft-merged-deobf-*.jar' ! -name '*sources*' 2>/dev/null | head -n 1)
+          if [ -z "$MC" ]; then
+            MC=$(find ~/.gradle -name 'minecraft*.jar' ! -name '*sources*' -printf '%s %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)
+          fi
+          say "== Выбран jar: $MC"
+          if [ -z "$MC" ] || [ ! -f "$MC" ]; then
+            say "ОШИБКА: jar Minecraft не найден, дамп невозможен"
+            exit 0
+          fi
+
+          # ---------------------------------------------------------------- 1. сигнатуры всех классов Minecraft
+          say "== 1. javap (public + protected, включая вложенные классы)"
+          unzip -Z1 "$MC" </dev/null | grep -E '^(net/minecraft|com/mojang)/.*\.class$' | grep -vE '\$[0-9]' | grep -v 'package-info' | sed 's/\.class$//; s#/#.#g' | sort > "$W/classes.txt"
+          say "классов: $(wc -l < "$W/classes.txt")"
+          xargs -a "$W/classes.txt" -n 300 javap -protected -constants -cp "$MC" 2>>"$OUT/javap-errors.txt" </dev/null | gzip -9 > "$OUT/mc-protected.txt.gz"
+          ls -la "$OUT/mc-protected.txt.gz" | tee -a "$LOG"
+
+          # ---------------------------------------------------------------- 2. публичный API Fabric
+          say "== 2. Fabric API и Fabric Loader"
+          FJ="$W/fjars"
+          mkdir -p "$FJ/nested"
+          find ~/.gradle -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' \( -path '*files-2.1/net.fabricmc.fabric-api/*' -o -path '*files-2.1/net.fabricmc/fabric-loader/*' \) 2>/dev/null | sort > "$W/fabric-jars.txt"
+          while read -r j; do
+            unzip -Z1 "$j" </dev/null 2>/dev/null | grep -E '^META-INF/jars/.*\.jar$' | while read -r n; do
+              unzip -q -o -j "$j" "$n" -d "$FJ/nested" </dev/null
+            done
+          done < "$W/fabric-jars.txt"
+          find "$FJ/nested" -name '*.jar' 2>/dev/null | sort >> "$W/fabric-jars.txt"
+          cat "$W/fabric-jars.txt" >> "$LOG"
+          : > "$OUT/fabric-api.txt"
+          while read -r j; do
+            echo "######## $(basename "$j")" >> "$OUT/fabric-api.txt"
+            unzip -Z1 "$j" </dev/null 2>/dev/null | grep -E '^net/fabricmc/.*\.class$' | grep -vE '/(impl|mixin|mixins|internal)/' | grep -vE '\$[0-9]' | sed 's/\.class$//; s#/#.#g' | sort > "$W/fc.txt"
+            if [ -s "$W/fc.txt" ]; then
+              xargs -a "$W/fc.txt" -n 300 javap -protected -constants -cp "$j" >> "$OUT/fabric-api.txt" 2>>"$OUT/javap-errors.txt" </dev/null
+            fi
+          done < "$W/fabric-jars.txt"
+          gzip -9 "$OUT/fabric-api.txt"
+          ls -la "$OUT/fabric-api.txt.gz" | tee -a "$LOG"
+
+          # ---------------------------------------------------------------- 3. исходники нужных пакетов (Vineflower)
+          say "== 3. Исходники (Vineflower)"
+          CL="$W/cls"
+          SRC="$W/srcout"
+          mkdir -p "$CL" "$SRC"
+          unzip -q -o "$MC" \
+            'net/minecraft/world/entity/*' \
+            'net/minecraft/client/model/*' \
+            'net/minecraft/client/renderer/entity/*' \
+            'net/minecraft/client/animation/*' \
+            'net/minecraft/client/player/*' \
+            'net/minecraft/network/syncher/*' \
+            'net/minecraft/world/damagesource/*' \
+            'net/minecraft/core/registries/*' \
+            'net/minecraft/resources/*' \
+            'net/minecraft/server/level/ServerPlayer*' \
+            'net/minecraft/server/level/ServerEntity*' \
+            'net/minecraft/server/network/ServerGamePacketListenerImpl*' \
+            'net/minecraft/network/protocol/game/ServerboundPlayer*' \
+            'net/minecraft/world/level/storage/Value*' \
+            'net/minecraft/world/level/storage/TagValue*' \
+            -x 'net/minecraft/world/entity/ai/behavior/*' \
+            -d "$CL" </dev/null > /dev/null 2>&1
+          say "классов к декомпиляции: $(find "$CL" -name '*.class' | wc -l)"
+
+          VF="$W/vf.jar"
+          if [ ! -s "$VF" ]; then
+            VER=$(curl -fsSL https://repo1.maven.org/maven2/org/vineflower/vineflower/maven-metadata.xml 2>/dev/null | grep -o '<release>[^<]*' | head -n 1 | cut -d'>' -f2)
+            [ -n "$VER" ] || VER=1.11.1
+            say "Vineflower версии $VER"
+            curl -fsSL -o "$VF" "https://repo1.maven.org/maven2/org/vineflower/vineflower/$VER/vineflower-$VER.jar" || rm -f "$VF"
+          fi
+          if [ -s "$VF" ]; then
+            timeout 25m java -Xmx3g -jar "$VF" -dgs=1 -rsy=1 -mpm=30 -e="$MC" "$CL" "$SRC" > "$W/vf.log" 2>&1 </dev/null
+            tail -n 5 "$W/vf.log" | tee -a "$LOG"
+          else
+            say "Vineflower скачать не удалось"
+          fi
+          say "готовых .java: $(find "$SRC" -name '*.java' 2>/dev/null | wc -l)"
+          BIG=$(find "$SRC" -name '*.java' -size +20k 2>/dev/null | wc -l)
+          say "крупных файлов (больше 20 КБ): $BIG"
+          if [ "$BIG" -ge 5 ]; then
+            if command -v zip >/dev/null 2>&1; then (cd "$SRC" && zip -qr9 "$OUT/src.zip" .); else jar --create --no-manifest --file "$OUT/src.zip" -C "$SRC" .; fi
+            ls -la "$OUT/src.zip" | tee -a "$LOG"
+          else
+            say "Декомпиляция не удалась, дальше сработает запасной вариант"
+          fi
+          say "== Готово"
+          ls -la "$OUT"
+
+      - name: Запасной вариант для исходников
+        continue-on-error: true
+        working-directory: ${{ env.SRC }}
+        run: |
+          if [ -s "$GITHUB_WORKSPACE/api-dump/src.zip" ]; then
+            echo "Исходники уже есть, запасной вариант не нужен"
+            exit 0
+          fi
+          timeout 35m gradle genSources --no-daemon --console=plain || true
+          SJ=$(find ~/.gradle -name 'minecraft-merged-deobf-*-sources.jar' | head -n 1)
+          echo "jar с исходниками: $SJ"
+          if [ -n "$SJ" ]; then
+            D="$GITHUB_WORKSPACE/srcout2"
+            mkdir -p "$D"
+            unzip -q -o "$SJ" 'net/minecraft/world/entity/*' 'net/minecraft/client/model/*' 'net/minecraft/client/renderer/entity/*' 'net/minecraft/client/animation/*' 'net/minecraft/client/player/*' 'net/minecraft/network/syncher/*' 'net/minecraft/world/damagesource/*' 'net/minecraft/core/registries/*' 'net/minecraft/resources/*' 'net/minecraft/server/level/ServerPlayer*' 'net/minecraft/server/level/ServerEntity*' 'net/minecraft/server/network/ServerGamePacketListenerImpl*' 'net/minecraft/network/protocol/game/ServerboundPlayer*' 'net/minecraft/world/level/storage/Value*' 'net/minecraft/world/level/storage/TagValue*' -d "$D" || true
+            mkdir -p "$GITHUB_WORKSPACE/api-dump"
+            if command -v zip >/dev/null 2>&1; then (cd "$D" && zip -qr9 "$GITHUB_WORKSPACE/api-dump/src.zip" .); else jar --create --no-manifest --file "$GITHUB_WORKSPACE/api-dump/src.zip" -C "$D" .; fi
+          fi
+
+      - name: Приложить результат
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-dump
+          path: api-dump/
+          retention-days: 7
